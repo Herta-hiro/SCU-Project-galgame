@@ -1,5 +1,20 @@
 #include "game.h"
 #include <string.h>
+#include <stdlib.h>
+#include <errno.h>
+
+int parse_number(const char *s, int min, int max, int *out)
+{
+    const char *p = s;
+    if (*p == '+' || *p == '-') p++;
+    if (*p < '0' || *p > '9') return 0;
+    errno = 0;
+    char *end;
+    long n = strtol(s, &end, 10);
+    if (errno || *end || n < min || n > max) return 0;
+    *out = (int)n;
+    return 1;
+}
 
 /* 返回 p 处一个码点占的字节数。
    和“只看首字节”的写法不同：这里会校验后面的续字节是否真的存在且是续字节，
@@ -11,6 +26,7 @@ int utf8_seq_len(const char *p)
     int need;
 
     if (c < 0x80) return 1;
+    if (c < 0xc2 || c > 0xf4) return 1;
     if ((c >> 5) == 0x06)      need = 2;
     else if ((c >> 4) == 0x0E) need = 3;
     else if ((c >> 3) == 0x1E) need = 4;
@@ -20,6 +36,9 @@ int utf8_seq_len(const char *p)
         unsigned char n = (unsigned char)p[i];
         if (n == '\0' || (n & 0xC0) != 0x80) return 1;
     }
+    unsigned char b = (unsigned char)p[1];
+    if ((c == 0xe0 && b < 0xa0) || (c == 0xed && b >= 0xa0) ||
+        (c == 0xf0 && b < 0x90) || (c == 0xf4 && b >= 0x90)) return 1;
     return need;
 }
 
@@ -44,10 +63,12 @@ int utf8_char_count(const char *s)
    返回实际复制的码点数。打字机效果靠这个做，不能按字节截断。 */
 int utf8_truncate(char *dst, int dst_size, const char *src, int max_chars)
 {
+    if (dst_size <= 0) return 0;
     int chars = 0;
     int pos = 0;
 
     while (*src && chars < max_chars) {
+        if (is_orphan(src)) { src++; continue; }
         int len = utf8_seq_len(src);
         if (pos + len >= dst_size) break;
         memcpy(dst + pos, src, (size_t)len);

@@ -40,6 +40,24 @@ stage3 会等玩家出现，关心藏在细节里，嘴硬。
 stage4 只对玩家有轻微例外，但会回避直接表白。
 
 # 没配 API key 时按阶段返回这些离线台词，方便无网络演示
+# offline.节点id.选项序号 按场景回应，序号从 1 开始。需要限定阶段可加 .阶段号。
+offline.meet.1 沈知霁：嗯。右边还有点位置。
+offline.meet.1 旁白：她把散开的索引贴拢成一叠，腾出了半张桌子。
+offline.meet.2 沈知霁：杯盖拧紧就行。
+offline.meet.2 旁白：她看了一眼你的水杯，低头接着往下写。
+offline.day2.1 沈知霁：不用特意早来。这里不能占座。
+offline.day2.1 旁白：她把帆布包从脚边挪开，给你让了条道。
+offline.after_day2.1 沈知霁：先看卷末。有的索引单独装订。
+offline.after_day2.1 旁白：她指了指目录下面一行极小的字。
+offline.after_index.1 沈知霁：那你呢？
+offline.after_index.1 旁白：你指了指门外刚到的车。她点点头，往前台走去。
+offline.after_rain.1 沈知霁：拿到就好。
+offline.after_rain.1 旁白：她把杯盖旋紧，又翻了一页。
+offline.exam_week.1 沈知霁：还有一页没看完。
+offline.exam_week.1 旁白：那一页上，密密麻麻的批注已经写到了页脚。
+offline.exam_week.1.1 沈知霁：你以前这个点都在。
+offline.exam_week.1.1 旁白：她停了一下，把复习资料推回自己那边。
+offline.exam_week.1.1 沈知霁：考试辛苦了。
 offline0 沈知霁：椅子没人。
 offline0 旁白：她把书往自己那边收了收，笔尖没停。
 offline0 沈知霁：别碰桌上那摞书，也别把奶茶放这边。

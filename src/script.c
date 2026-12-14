@@ -47,6 +47,8 @@ int script_load(Game *g, const char *path)
     int    first = 1;
     int    line_no = 0;
 
+    const char *error = NULL;
+#define REJECT(msg) do { error = (msg); goto invalid; } while (0)
     while (fgets(buf, (int)sizeof(buf), f)) {
         line_no++;
 
@@ -78,19 +80,21 @@ int script_load(Game *g, const char *path)
 
         /* :: 节点 */
         if (line[0] == ':' && line[1] == ':') {
-            if (g->node_count >= MAX_NODES) break;
+            if (g->node_count >= MAX_NODES) REJECT("节点超过上限");
+            char *id = ltrim(line + 2);
+            if (!*id || strlen(id) >= MAX_ID || script_find(g,id)>=0) REJECT("节点 id 为空、过长或重复");
             cur = g->node_count++;
             memset(&g->nodes[cur], 0, sizeof(Node));
             copy_str(g->nodes[cur].id, MAX_ID, ltrim(line + 2));
             continue;
         }
 
-        if (cur < 0) continue;   /* 节点声明之前的行忽略 */
+        if (cur < 0) REJECT("首个节点之前有内容");
 
         /* -> 选项：最多五列，后三列可省略 */
         if (line[0] == '-' && line[1] == '>') {
             char *body = ltrim(line + 2);
-            if (g->nodes[cur].choice_count >= MAX_CHOICES) continue;
+            if (g->nodes[cur].choice_count >= MAX_CHOICES) REJECT("选项超过上限");
 
             char *field[5] = { 0 };
             int   nf = 0;
@@ -104,14 +108,26 @@ int script_load(Game *g, const char *path)
                 p = bar + 1;
                 field[nf++] = p;
             }
-            if (nf < 2) continue;          /* 至少要有 选项文字|目标 */
+            if (nf < 2 || strchr(p, '|')) REJECT("选项列数错误");
+            for (int k=0;k<nf;k++) { field[k]=ltrim(field[k]); rtrim(field[k]); }
+            if (!*field[0] || !*field[1]) REJECT("选项文字和目标不能为空");
+            if (*field[1]!='@' && nf==4 && *field[3]) REJECT("普通选项好感度应写第五列，例如 文字|目标|台词||+2");
 
             Choice *c = &g->nodes[cur].choices[g->nodes[cur].choice_count++];
+            if (strlen(field[0])>=sizeof(c->text) || strlen(field[1])>=sizeof(c->target) ||
+                (field[2] && strlen(field[2])>=sizeof(c->prompt)) ||
+                (field[3] && strlen(field[3])>=sizeof(c->scene))) REJECT("选项字段过长");
+            if (field[1][0]=='@') {
+                const char *id=field[1]+1, *sep=strchr(id, ':');
+                size_t n=sep ? (size_t)(sep-id) : strlen(id);
+                if (!n || n>=MAX_ID || (sep && (!sep[1] || strlen(sep+1)>=MAX_ID))) REJECT("AI 角色或返回节点无效");
+            } else if (strlen(field[1]) >= MAX_ID) REJECT("目标过长");
             copy_str(c->text, (int)sizeof(c->text), field[0]);
-            copy_str(c->target, MAX_ID, ltrim(field[1]));
+            copy_str(c->target, sizeof(c->target), field[1]);
             if (field[2]) copy_str(c->prompt, (int)sizeof(c->prompt), field[2]);
             if (field[3]) copy_str(c->scene,  (int)sizeof(c->scene),  field[3]);
-            c->affinity = field[4] ? atoi(ltrim(field[4])) : 1;
+            c->affinity = 1;
+            if (field[4] && !parse_number(field[4], -100, 100, &c->affinity)) REJECT("好感增量应为 -100 到 100 的整数");
 
             rtrim(c->text);
             rtrim(c->target);
@@ -121,11 +137,13 @@ int script_load(Game *g, const char *path)
         }
 
         /* 台词或旁白 */
-        if (g->nodes[cur].line_count >= MAX_LINES) continue;
+        if (g->nodes[cur].line_count >= MAX_LINES) REJECT("台词行数超过上限");
 
         char *bar = strchr(line, '|');
         Line *ln = &g->nodes[cur].lines[g->nodes[cur].line_count++];
 
+        if ((bar && (size_t)(bar-line)>=sizeof(ln->speaker)) ||
+            strlen(bar ? ltrim(bar+1) : line)>=MAX_TEXT) REJECT("说话人或台词过长");
         if (bar) {
             *bar = '\0';
             copy_str(ln->speaker, (int)sizeof(ln->speaker), line);
@@ -136,8 +154,30 @@ int script_load(Game *g, const char *path)
         }
     }
 
+    if (ferror(f)) REJECT("剧本读取失败");
+    for (int i=0; i<g->node_count; i++) {
+        Node *node=&g->nodes[i];
+        for (int j=0;j<node->choice_count;j++) {
+            Choice *c=&node->choices[j];
+            const char *id=c->target;
+            if (choice_is_ai(c)) {
+                id=strchr(id, ':');
+                if (!id) continue;
+                id++;
+            }
+            if (script_find(g,id)<0) {
+                fprintf(stderr,"%s 节点 %s 选项 %d 找不到 %s\n",path,node->id,j+1,id);
+                fclose(f); return 0;
+            }
+        }
+    }
     fclose(f);
     return g->node_count > 0;
+invalid:
+    fprintf(stderr,"%s:%d %s\n",path,line_no,error);
+    fclose(f);
+    return 0;
+#undef REJECT
 }
 
 int script_find(const Game *g, const char *id)

@@ -1,5 +1,7 @@
 #ifndef AI_H
 #define AI_H
+#include "game.h"
+#include <stdio.h>
 
 /* AI 支线接口层。
  *
@@ -17,6 +19,7 @@
    AI_SSE_TRUNCATED 这条增量太长，delta 里只有前半截 */
 #define AI_SSE_DONE       (-1)
 #define AI_SSE_TRUNCATED  (-2)
+#define AI_SSE_INVALID    (-3)
 
 #define AI_PERSONA_MAX 1600
 #define AI_RULES_MAX   1600
@@ -56,6 +59,8 @@ typedef struct {
 
 void ai_init(void);
 void ai_shutdown(void);
+void ai_cancel(void);
+void ai_preview_config(void);
 
 int  ai_is_configured(void);
 void ai_set_config(const char *api_key, const char *model);
@@ -75,5 +80,9 @@ const char *ai_error(void);
 /* 纯函数，可离线单测 */
 int ai_build_request_json(const AiPrompt *p, char *out, int out_size);
 int ai_parse_sse_line(const char *line, char *delta, int delta_size);
+int ai_read_stream(FILE *stream, char reply[AI_REPLY_MAX]);
+int ai_parse_reply(const char *reply, const char *name, int generated, Node *out);
+int ai_transfer(const char *body,const char *key,char reply[AI_REPLY_MAX]);
+int ai_cancelled(void);
 
 #endif

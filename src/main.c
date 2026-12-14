@@ -19,7 +19,7 @@
    进程的 DPI 感知级别只能设置一次，这里抢先声明为“不感知”，
    raylib 内部再想设置会失败。代价是 Windows 会拉伸窗口内容，高缩放下字略糊。 */
 #if defined(_WIN32)
-__declspec(dllimport) int __stdcall SetProcessDpiAwarenessContext(void *value);
+void set_dpi_mode(void);
 #endif
 
 static Game  g_game;
@@ -33,7 +33,7 @@ static int   g_quit;          /* 用户主动退出，与剧本“本章结束�
 
 static void toast(const char *msg)
 {
-    snprintf(g_toast, sizeof(g_toast), "%s", msg);
+    utf8_copy(g_toast,sizeof g_toast,msg);
     g_toast_timer = 1.8f;
 }
 
@@ -90,59 +90,13 @@ static void start_line(Game *g)
         ui_begin_line("", "");
     }
 
-    mark_read(g);
+
     g_skip_timer = 0.0f;
 }
 
 /* ---------------- AI 支线 ---------------- */
 
-/* 把模型返回的文本切成若干行，每行按「名字：内容」拆开 */
-static void parse_reply(const char *reply, Node *out)
-{
-    out->line_count = 0;
-    const char *p = reply;
-
-    while (*p && out->line_count < MAX_LINES) {
-        const char *nl = strchr(p, '\n');
-        int len = nl ? (int)(nl - p) : (int)strlen(p);
-
-        if (len > 0) {
-            char buf[MAX_TEXT];
-            if (len >= MAX_TEXT) {
-                /* 截断点落在汉字中间就往回退到码点边界，
-                   免得尾部留一个孤立首字节，后面被当成一个字符去读 */
-                len = MAX_TEXT - 1;
-                while (len > 0 && ((unsigned char)p[len] & 0xC0) == 0x80) len--;
-            }
-            memcpy(buf, p, (size_t)len);
-            buf[len] = '\0';
-
-            int end = (int)strlen(buf);
-            while (end > 0 && (buf[end - 1] == '\r' || buf[end - 1] == ' '))
-                buf[--end] = '\0';
-
-            if (buf[0]) {
-                Line *ln = &out->lines[out->line_count++];
-                char *colon = strstr(buf, "：");      /* 全角冒号占 3 字节 */
-                int   cw    = 3;
-
-                if (!colon) { colon = strchr(buf, ':'); cw = 1; }
-
-                if (colon) {
-                    *colon = '\0';
-                    snprintf(ln->speaker, sizeof(ln->speaker), "%s", buf);
-                    snprintf(ln->text, sizeof(ln->text), "%s", colon + cw);
-                } else {
-                    ln->speaker[0] = '\0';
-                    snprintf(ln->text, sizeof(ln->text), "%s", buf);
-                }
-            }
-        }
-
-        if (!nl) break;
-        p = nl + 1;
-    }
-}
+static char active_name[40];
 
 /* 把一句对话塞进“已知信息”，只保留最近若干条，满一行丢一行。 */
 static void memory_push(Game *g, const char *who, const char *what)
@@ -189,28 +143,28 @@ static void fill_ai_prompt(Game *g, const Choice *c, const char *char_id, AiProm
     snprintf(p->stage,          sizeof(p->stage),          "%s", character_stage_name(stage));
     snprintf(p->stage_tone,     sizeof(p->stage_tone),     "%s", card->stage_tone[stage]);
     /* 按码点截断，避免把汉字切一半塞进 JSON */
-    utf8_truncate(p->memory, (int)sizeof(p->memory), g->ai_memory, 660);
+    utf8_copy(p->memory, sizeof p->memory, g->ai_memory);
 
-    if (card->offline[stage][0])
-        snprintf(p->offline, sizeof(p->offline), "%s", card->offline[stage]);
+    const Node *node=game_current_node(g);
+    int choice=0;
+    for (int i=0;node && i<node->choice_count;i++)
+        if (c==&node->choices[i]) choice=i+1;
+    const char *offline=character_offline(card,node?node->id:"",choice,stage);
+    utf8_copy(p->offline,sizeof p->offline,offline);
 
     p->affection = g->affinity;
 }
 
-static void begin_ai_branch(Game *g, const Choice *c, const char *char_id, const char *ret_id)
+static int begin_ai_branch(Game *g, const Choice *c, const char *char_id, const char *ret_id)
 {
     AiPrompt p;
     fill_ai_prompt(g, c, char_id, &p);   /* 用推送前的“已知信息”拼提示词 */
 
     if (!ai_request(&p)) {
-        /* 上一个请求还没回来，或者线程起不来。
-           早先返回值被丢弃、g_ai_pending 却已经置 1，
-           玩家选的这个选项会被上一个请求的回复顶替。 */
-        const char *why = (ai_state() == AI_BUSY) ? "上一个回复还在生成，请稍等"
-                                                  : ai_error();
-        toast(why[0] ? why : "无法发起请求");
-        return;
+        toast(ai_state()==AI_BUSY?"上一个回复还在生成，请稍等":ai_error());
+        return 0;
     }
+    utf8_copy(active_name,sizeof active_name,p.character_name);
 
     /* 玩家这句也记进“已知信息”，下一轮生成能接上 */
     memory_push(g, "玩家", p.user_input);
@@ -220,13 +174,14 @@ static void begin_ai_branch(Game *g, const Choice *c, const char *char_id, const
 
     g->ai_active = 0;
     g_ai_pending = 1;
+    return 1;
 }
 
 static void finish_ai_branch(Game *g)
 {
     memset(&g->ai_node, 0, sizeof(Node));
     snprintf(g->ai_node.id, sizeof(g->ai_node.id), "__ai");
-    parse_reply(ai_reply(), &g->ai_node);
+    ai_parse_reply(ai_reply(),active_name,ai_from_cache()!=2,&g->ai_node);
 
     if (g->ai_node.line_count == 0) {
         g_ai_pending = 0;
@@ -248,7 +203,7 @@ static void finish_ai_branch(Game *g)
 
     start_line(g);
 
-    if (ai_truncated())                 toast("回复太长，已截断");
+    if (*ai_error())                    toast(ai_error());
     else if (ai_from_cache() == 2)      toast("离线模式 · 未配置 API key");
     else if (ai_from_cache() == 1)      toast("读取缓存");
 }
@@ -257,6 +212,8 @@ static void finish_ai_branch(Game *g)
 
 static void advance_game(Game *g)
 {
+    if (ui_next_page()) return;
+    mark_read(g);
     if (g->ai_active) {
         if (g->line_index + 1 < g->ai_node.line_count) {
             g->line_index++;
@@ -292,10 +249,11 @@ static void handle_choice(Game *g)
                 return;
             }
 
+            int previous=g->affinity;
             g->affinity += n->choices[i].affinity;
             if (g->affinity < 0)   g->affinity = 0;
             if (g->affinity > 100) g->affinity = 100;
-            begin_ai_branch(g, &n->choices[i], cid, rid);
+            if (!begin_ai_branch(g, &n->choices[i], cid, rid)) g->affinity=previous;
             return;
         }
 
@@ -346,19 +304,32 @@ static void update_title(void)
     }
 }
 
+static int pending_overwrite=-1;
 static void update_slots(void)
 {
     int act = menu_update_slots();
     int saving = (g_game.state == STATE_SAVE);
 
     if (act == SLOT_CLOSE) {
+        pending_overwrite=-1;
         g_game.state = g_prev_state;
         return;
     }
     if (act < 0 || act >= SAVE_SLOTS) return;
 
     if (saving) {
-        toast(save_write(&g_game, act) ? "已存档" : "存档失败");
+        SaveSlotInfo info;
+        SlotStatus status=save_slot_info(&g_game,act,&info);
+        if (status==SLOT_IO) { toast(save_status_text(status)); return; }
+        if (status!=SLOT_EMPTY && pending_overwrite!=act) {
+            pending_overwrite=act;
+            toast("再次选择同一槽位确认覆盖，Esc 取消");
+            return;
+        }
+        pending_overwrite=-1;
+        if (!save_write(&g_game,act)) { toast("存档失败"); return; }
+        menu_refresh_slots(&g_game);
+        toast("已存档");
         g_game.state = STATE_GAME;
     } else {
         if (save_read(&g_game, act)) {
@@ -372,7 +343,8 @@ static void update_slots(void)
             start_line(&g_game);
             toast("已读取");
         } else {
-            toast("该槽位没有存档");
+            SaveSlotInfo info;
+            toast(save_status_text(save_slot_info(&g_game,act,&info)));
         }
     }
 }
@@ -384,11 +356,10 @@ static void update_log(void)
 
 static void update_game(void)
 {
-    /* 生成期间一律不接输入，连 Esc / S / L / Tab 也不行。
-       早先这几个键排在下面那句 return 之前：生成中可以回标题、开新游戏或读档，
-       旧请求回来后会被无条件套进新时间线，播完还跳回旧的返回节点。
-       堵住输入比给请求编号简单，也不会出现“回来一个没人认领的回复”。 */
-    if (g_ai_pending) return;
+    if (g_ai_pending) {
+        if (IsKeyPressed(KEY_ESCAPE)) ai_cancel();
+        return;
+    }
 
     float dt = GetFrameTime();
     int fast = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
@@ -414,6 +385,7 @@ static void update_game(void)
         return;
     }
     if (IsKeyPressed(KEY_TAB)) {
+        menu_reset_log();
         g_game.state = STATE_LOG;
         return;
     }
@@ -446,7 +418,7 @@ static void update_game(void)
 
 static void draw_ai_pending(void)
 {
-    const char *msg = "正在生成……";
+    const char *msg = "正在生成……  Esc 使用离线台词";
     float w = ui_text_width(msg, 24);
     DrawRectangle(0, 0, SCREEN_W, SCREEN_H, (Color){ 4, 6, 9, 150 });
     ui_draw_text(msg, (SCREEN_W - w) * 0.5f, SCREEN_H * 0.5f - 40, 24,
@@ -491,14 +463,15 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--node") == 0 && i + 1 < argc) {
             shot_node = argv[++i];
         } else if (strcmp(argv[i], "--aff") == 0 && i + 1 < argc) {
-            shot_aff = atoi(argv[++i]);
+            if (!parse_number(argv[++i],0,100,&shot_aff)) { fprintf(stderr,"--aff 需要 0 到 100 的整数\n"); return 1; }
         } else {
             fprintf(stderr, "看不懂的参数: %s\n", argv[i]);
+            return 1;
         }
     }
 
 #if defined(_WIN32)
-    SetProcessDpiAwarenessContext((void *)(long long)-1);
+    set_dpi_mode();
 #endif
 
     if (!script_load(&g_game, "data/main.gal")) {
@@ -508,11 +481,25 @@ int main(int argc, char **argv)
     printf("剧本已加载: %d 个节点\n", g_game.node_count);
 
     int cards = characters_load("data/characters.gal");
+    if (cards<0) return 1;
+    for (int i=0;cards && i<g_game.node_count;i++) {
+        Node *node=g_game.nodes+i;
+        for (int j=0;j<node->choice_count;j++) if (choice_is_ai(node->choices+j)) {
+            char cid[MAX_ID],rid[MAX_ID];
+            choice_split_ai(node->choices+j,cid,MAX_ID,rid,MAX_ID);
+            if (!character_find(cid)) {
+                fprintf(stderr,"节点 %s 选项 %d 找不到角色 %s\n",node->id,j+1,cid);
+                return 1;
+            }
+        }
+    }
     printf("角色卡已加载: %d 张\n", cards);
 
     /* 调试：把某条 AI 分支真正会发出去的 JSON 打到文件里，不用开窗口。
        用法: gal.exe --prompt --node meet --aff 55            */
+    if (shot_node && script_find(&g_game,shot_node)<0) { fprintf(stderr,"找不到节点 %s\n",shot_node); return 1; }
     if (dump_prompt) {
+        ai_preview_config();
         const char *nid = shot_node ? shot_node : "meet";
         if (shot_aff < 0)   shot_aff = 0;
         if (shot_aff > 100) shot_aff = 100;
@@ -538,13 +525,11 @@ int main(int argc, char **argv)
         fill_ai_prompt(&g_game, &sn->choices[picked], cid, &p);
 
         static char json[32768];
-        ai_build_request_json(&p, json, (int)sizeof(json));
-
-        FILE *out = fopen("prompt-preview.json", "wb");
-        if (out) {
-            fputs(json, out);
-            fclose(out);
-        }
+        if (ai_build_request_json(&p,json,sizeof json)<0) { fprintf(stderr,"请求序列化失败\n"); return 1; }
+        FILE *out=fopen("prompt-preview.json","wb");
+        if (!out) { perror("prompt-preview.json"); return 1; }
+        int ok=fputs(json,out)!=EOF;
+        if (fclose(out)!=0 || !ok) { fprintf(stderr,"无法写入请求预览\n"); return 1; }
         printf("prompt -> prompt-preview.json (%d 字节)\n", (int)strlen(json));
         ai_shutdown();
         return 0;
@@ -560,7 +545,8 @@ int main(int argc, char **argv)
     SetExitKey(KEY_NULL);
 
     ui_init();
-    ai_init();
+    if (shot) ai_preview_config(); else ai_init();
+    if (!shot) menu_refresh_slots(&g_game);
 
     g_game.state = STATE_TITLE;
 
@@ -579,10 +565,7 @@ int main(int argc, char **argv)
             start_line(&g_game);
         } else if (strcmp(shot, "save") == 0) {
             game_restart(&g_game);
-            save_write(&g_game, 0);
-            g_game.line_index = 1;
-            g_game.affinity = 4;
-            save_write(&g_game, 1);
+            menu_preview_slots(&g_game);
             g_game.state = STATE_SAVE;
         } else if (strcmp(shot, "ai") == 0) {
             /* 走一遍 AI 支线：无 key 时命中角色卡里的离线台词，按好感阶段取。
@@ -619,6 +602,7 @@ int main(int argc, char **argv)
                 const Line *ln = &g_game.nodes[g_game.node_index].lines[i];
                 log_push(&g_game, ln->speaker, ln->text);
             }
+            menu_reset_log();
             g_game.state = STATE_LOG;
         }
 
@@ -646,6 +630,7 @@ int main(int argc, char **argv)
         return 0;
     }
 
+    int last_screen=-1;
     while (!WindowShouldClose() && !g_quit) {
         float dt = GetFrameTime();
 
@@ -667,6 +652,11 @@ int main(int argc, char **argv)
             default: break;
         }
 
+        if (last_screen!=g_game.state) {
+            last_screen=g_game.state;
+            if (last_screen==STATE_TITLE || last_screen==STATE_SAVE || last_screen==STATE_LOAD)
+                menu_refresh_slots(&g_game);
+        }
         int fast = (g_game.state == STATE_GAME) &&
                    (IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL));
         ui_tick(dt, fast);

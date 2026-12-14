@@ -1,168 +1,106 @@
-/* 存档 / 读档的离线单元测试。不依赖 raylib，可直接编译运行。
-   编译: gcc tools/test_save.c src/script.c src/save.c src/util.c -Isrc -o test_save.exe
-   运行: 在 gal 目录下执行 test_save.exe
-
-   存档一律写进 test_save_tmp/（靠 GAL_SAVE_DIR 指定），跑完就删：
-   早先直接写当前目录，跑一次测试就把玩家三号槽位的存档覆盖掉了；
-   玩家自己有存档时，“空槽位读取失败”那条断言还会误报失败。 */
-
+/* gcc -std=c11 -Isrc tools/test_save.c src/script.c src/save.c src/util.c -o test_save.exe */
+#ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "game.h"
 #include <stdio.h>
-#include <string.h>
 #include <stdlib.h>
-
-#if defined(_WIN32)
+#include <string.h>
+#include <time.h>
+#ifdef _WIN32
 #include <direct.h>
-#define MAKE_DIR(p)   _mkdir(p)
-#define REMOVE_DIR(p) _rmdir(p)
-#define SET_ENV(s)    _putenv(s)
+#include <process.h>
+#define make_dir(p) _mkdir(p)
+#define set_dir(p) _putenv_s("GAL_SAVE_DIR",p)
+#define pid() _getpid()
 #else
-#include <sys/stat.h>
 #include <unistd.h>
-#define MAKE_DIR(p)   mkdir(p, 0755)
-#define REMOVE_DIR(p) rmdir(p)
-#define SET_ENV(s)    putenv(s)
+#include <sys/stat.h>
+#define make_dir(p) mkdir(p,0700)
+#define set_dir(p) setenv("GAL_SAVE_DIR",p,1)
+#define pid() getpid()
 #endif
 
-#define TMP_DIR "test_save_tmp"
+static int checks;
+#define CHECK(expr) do { checks++; if (!(expr)) { fprintf(stderr,"line %d: %s\n",__LINE__,#expr); exit(1); } } while (0)
+static Game g,before;
+static char path[180];
+static SaveSlotInfo si;
 
-static int failures = 0;
-
-static void check(const char *name, int cond)
+static void fixture(const unsigned char *bytes,size_t n)
 {
-    printf("%s  %s\n", cond ? "[ok]  " : "[FAIL]", name);
-    if (!cond) failures++;
+    FILE *f=fopen(path,"wb");
+    CHECK(f && fwrite(bytes,1,n,f)==n && fclose(f)==0);
 }
 
-static void tmp_path(int slot, char *out, int size)
+static void reject(SlotStatus expected)
 {
-    snprintf(out, (size_t)size, TMP_DIR "/save%d.sav", slot);
+    memset(g.read_bits,0x2a,sizeof g.read_bits);
+    g.affinity=42;
+    memcpy(&before,&g,sizeof g);
+    CHECK(save_slot_info(&g,2,&si)==expected && !si.exists);
+    CHECK(!save_read(&g,2));
+    CHECK(memcmp(&before,&g,sizeof g)==0);
 }
 
 int main(void)
 {
-    static Game g;
-    char path[160];
-
-    /* 存档目录指到临时目录，测试与玩家存档彻底隔离 */
-    static char env[64];
-    snprintf(env, sizeof(env), "GAL_SAVE_DIR=%s", TMP_DIR);
-    if (SET_ENV(env) != 0) {
-        printf("无法设置 GAL_SAVE_DIR\n");
-        return 1;
+    char dir[128];
+    snprintf(dir,sizeof dir,"test_save_tmp_%lld_%ld_abcdefghijklmnopqrstuvwxyz0123456789",(long long)time(NULL),(long)pid());
+    CHECK(strlen(dir)>58 && make_dir(dir)==0 && set_dir(dir)==0);
+    snprintf(path,sizeof path,"%s/save2.sav",dir);
+    CHECK(script_load(&g,"data/main.gal"));
+    reject(SLOT_EMPTY);
+    game_restart(&g);
+    game_enter_node(&g,"meet");
+    int meet=g.node_index;
+    CHECK(meet>0 && g.nodes[meet].line_count>=3);
+    g.read_bits[meet]=5;
+    CHECK(!save_write(&g,9) && !save_read(&g,-1));
+    g.line_index=99;
+    CHECK(!save_write(&g,0));
+    g.line_index=1;
+    for (int i=0;i<3;i++) { g.affinity=10+i; CHECK(save_write(&g,i)); }
+    for (int i=0;i<3;i++) {
+        game_restart(&g);
+        CHECK(save_read(&g,i) && g.affinity==10+i && g.node_index==meet && g.line_index==1);
+        CHECK(g.read_bits[meet]==5);
+        CHECK(save_slot_info(&g,i,&si)==SLOT_OK && si.exists && si.timestamp>0);
+        CHECK(si.preview[0] && !si.preview[sizeof si.preview-1] && si.affinity==g.affinity);
     }
-    MAKE_DIR(TMP_DIR);            /* 已存在时返回 -1，无所谓 */
-
-    if (!script_load(&g, "data/main.gal")) {
-        printf("剧本加载失败\n");
-        return 1;
-    }
-    printf("节点数 = %d，存档目录 = %s\n\n", g.node_count, TMP_DIR);
-
-    /* ---- 正常往返 ---- */
-    g.node_index  = 3;
-    g.line_index  = 0;
-    g.affinity    = 7;
-    g.read_bits[3] = 0x5;
-
-    check("保存返回成功", save_write(&g, 2) == 1);
-    check("存档文件存在", save_exists(2) == 1);
-
-    memset(&g, 0, sizeof(g));
-    script_load(&g, "data/main.gal");
-
-    check("读取返回成功", save_read(&g, 2) == 1);
-    check("节点指针还原", g.node_index == 3);
-    check("行指针还原", g.line_index == 0);
-    check("好感度还原", g.affinity == 7);
-    check("已读位图还原", g.read_bits[3] == 0x5);
-
-    /* ---- 槽位信息（供存读档界面显示） ---- */
-    SaveSlotInfo si;
-    check("槽位信息读取成功", save_slot_info(2, &si) == 1);
-    check("槽位信息标记为存在", si.exists == 1);
-    check("槽位信息带时间戳", si.timestamp > 0);
-    check("槽位预览非空", si.preview[0] != '\0');
-    check("槽位预览有终止符", si.preview[sizeof(si.preview) - 1] == '\0');
-    check("空槽位信息读取失败", save_slot_info(1, &si) == 0);
-
-    /* ---- 越界行号应被夹回 0 ---- */
-    g.node_index = 3;
-    g.line_index = 9;          /* honest 节点只有 1 行 */
-    save_write(&g, 2);
-    save_read(&g, 2);
-    check("越界行号夹回 0", g.line_index == 0);
-
-    /* ---- 空槽位读取应失败 ---- */
-    check("空槽位读取返回失败", save_read(&g, 1) == 0);
-
-    /* ---- 越界槽位应被拒绝 ---- */
-    check("非法槽位写拒绝", save_write(&g, 9) == 0);
-    check("非法槽位读拒绝", save_read(&g, 9) == 0);
-
-    /* ---- 损坏存档里的好感度不该漏到界面上 ---- */
-    g.node_index = 3;
-    g.line_index = 0;
-    g.affinity   = 9999;
-    save_write(&g, 2);
-    check("好感度超上限夹回 100", save_read(&g, 2) == 1 && g.affinity == 100);
-    check("槽位信息好感度也夹取", save_slot_info(2, &si) == 1 && si.affinity == 100);
-
-    g.affinity = -50;
-    save_write(&g, 2);
-    check("好感度为负夹回 0", save_read(&g, 2) == 1 && g.affinity == 0);
-
-    /* ---- 破坏 magic：拒绝读取，且不能污染当前这一局 ---- */
-    g.node_index = 1;
-    g.line_index = 0;
-    g.affinity   = 7;
-    g.read_bits[3] = 0x5;
-    save_write(&g, 2);
-    tmp_path(2, path, (int)sizeof(path));
-    {
-        FILE *f = fopen(path, "r+b");
-        if (f) {
-            unsigned int bad = 0xDEADBEEF;
-            fwrite(&bad, sizeof(bad), 1, f);
-            fclose(f);
-        }
-        check("magic 损坏后拒绝读取", save_read(&g, 2) == 0);
-        check("读取失败不改动已读位图", g.read_bits[3] == 0x5);
-        check("读取失败不改动进度",
-              g.node_index == 1 && g.line_index == 0 && g.affinity == 7);
-    }
-
-    /* ---- 截断的存档（位图只写了一半）同样不能污染当前这一局 ---- */
-    {
-        g.node_index   = 3;
-        g.line_index   = 0;
-        g.affinity     = 7;
-        g.read_bits[3] = 0x5;
-        check("重写存档", save_write(&g, 2) == 1);
-
-        static unsigned char buf[4096];
-        size_t n = 0;
-        FILE *in = fopen(path, "rb");
-        if (in) { n = fread(buf, 1, sizeof(buf), in); fclose(in); }
-
-        int keep = 20 + (int)(sizeof(int) * MAX_NODES / 2);   /* 头部 + 半张位图 */
-        int ok   = (n >= (size_t)keep);
-        FILE *out = fopen(path, "wb");
-        if (out) { ok = ok && (fwrite(buf, 1, (size_t)keep, out) == (size_t)keep); fclose(out); }
-
-        check("截断存档读取失败", ok && save_read(&g, 2) == 0);
-        check("截断存档不污染已读位图", g.read_bits[3] == 0x5);
-        check("截断存档不污染进度",
-              g.node_index == 3 && g.line_index == 0 && g.affinity == 7);
-    }
-
-    /* ---- 收尾：临时目录里的存档全部删掉 ---- */
-    for (int s = 0; s < SAVE_SLOTS; s++) {
-        tmp_path(s, path, (int)sizeof(path));
-        remove(path);
-    }
-    REMOVE_DIR(TMP_DIR);
-
-    printf("\n%s\n", failures == 0 ? "全部通过" : "存在失败项");
-    return failures == 0 ? 0 : 1;
+    Node temp=g.nodes[1]; g.nodes[1]=g.nodes[meet]; g.nodes[meet]=temp;
+    CHECK(save_read(&g,2) && g.node_index==1 && g.read_bits[1]==5);
+    Line line=g.nodes[1].lines[0];
+    g.nodes[1].lines[0]=g.nodes[1].lines[1]; g.nodes[1].lines[1]=line;
+    CHECK(save_read(&g,2) && g.line_index==0 && !g.read_bits[1]);
+    strcpy(g.nodes[1].lines[0].text,"changed");
+    reject(SLOT_MISMATCH);
+    CHECK(script_load(&g,"data/main.gal"));
+    g.affinity=9999;
+    CHECK(save_write(&g,2) && save_read(&g,2) && g.affinity==100);
+    CHECK(save_slot_info(&g,2,&si)==SLOT_OK && si.affinity==100);
+    g.affinity=-50;
+    CHECK(save_write(&g,2) && save_read(&g,2) && !g.affinity);
+    memset(g.read_bits,0x55,sizeof g.read_bits);
+    CHECK(save_write(&g,2));
+    unsigned char bytes[8192];
+    FILE *f=fopen(path,"rb");
+    CHECK(f);
+    size_t n=fread(bytes,1,sizeof bytes,f);
+    CHECK(n>200 && n<sizeof bytes && !ferror(f) && fclose(f)==0);
+    fixture(bytes,n/2); reject(SLOT_CORRUPT);
+    bytes[n-10]^=1; fixture(bytes,n); reject(SLOT_CORRUPT);
+    bytes[4]=99; fixture(bytes,n); reject(SLOT_UNSUPPORTED);
+    bytes[0]=0; fixture(bytes,n); reject(SLOT_CORRUPT);
+    unsigned char old[380]={'1','L','A','G',1};
+    old[16]=19; old[20]=3;
+    fixture(old,276); CHECK(save_read(&g,2) && g.affinity==19 && g.read_bits[0]==3);
+    fixture(old,20); reject(SLOT_CORRUPT);
+    old[4]=2;
+    utf8_truncate((char *)old+284,96,g.nodes[0].lines[0].text,24);
+    fixture(old,380); CHECK(save_read(&g,2) && g.node_index==0);
+    fixture(old,20); reject(SLOT_CORRUPT);
+    old[284]='X'; fixture(old,380); reject(SLOT_MISMATCH);
+    printf("save: %d checks passed (%s)\n",checks,dir);
+    return 0;
 }

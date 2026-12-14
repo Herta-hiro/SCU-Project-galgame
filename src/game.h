@@ -27,7 +27,7 @@ typedef struct {
    “玩家说的那句话”和“当前场景”，不写就用角色卡里的默认值。 */
 typedef struct {
     char text[80];
-    char target[MAX_ID];
+    char target[2 * MAX_ID + 1];
     char prompt[160];    /* 第三列：玩家这句话 */
     char scene[160];     /* 第四列：场景覆盖 */
     int  affinity;       /* 第五列：好感度增减，缺省 1（保持旧的 +1 行为） */
@@ -63,12 +63,15 @@ typedef struct {
 /* 用 magic + version 做兼容性判断，字段逐个写入，
    不直接 fwrite 整个结构体，避免编译器对齐差异。 */
 
-#define SAVE_MAGIC    0x47414C31u   /* "GAL1" */
-#define SAVE_VERSION  2u
+#define LEGACY_MAGIC  0x47414C31u   /* v1/v2 的原始字节为 1LAG */
+#define SAVE_MAGIC    0x33434541u   /* AEC3，独立于多章节引擎的存档格式 */
+#define SAVE_VERSION  3u
 #define SAVE_SLOTS    3
 
+typedef enum { SLOT_EMPTY, SLOT_OK, SLOT_CORRUPT, SLOT_UNSUPPORTED, SLOT_MISMATCH, SLOT_IO } SlotStatus;
 typedef struct {
     int       exists;
+    SlotStatus status;
     long long timestamp;      /* Unix 秒 */
     int       node_index;
     int       line_index;
@@ -124,8 +127,9 @@ void choice_split_ai(const Choice *c, char *char_id, int char_size,
 /* save.c */
 int save_write(const Game *g, int slot);
 int save_read(Game *g, int slot);
-int save_exists(int slot);
-int save_slot_info(int slot, SaveSlotInfo *info);
+SlotStatus save_slot_info(const Game *g, int slot, SaveSlotInfo *info);
+const char *save_status_text(SlotStatus status);
+int parse_number(const char *s, int min, int max, int *out);
 
 /* util.c */
 /* 码点占的字节数；尾部不完整或非法序列按 1 算，调用方永远不会读过 NUL */

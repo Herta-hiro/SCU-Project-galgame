@@ -20,6 +20,25 @@ static const char *STAGE_LABEL[5] = {
 
 static CharacterCard g_cards[MAX_CARDS];
 static int           g_card_count;
+typedef struct {
+    const CharacterCard *card;
+    char key[MAX_ID+16];
+    char text[CARD_OFFLINE_MAX];
+} SceneReply;
+static SceneReply replies[MAX_NODES*MAX_CHOICES];
+static int reply_count, field_error;
+
+const char *character_offline(const CharacterCard *card,const char *node,int choice,int stage)
+{
+    char key[MAX_ID+16];
+    snprintf(key,sizeof key,"%s.%d.%d",node,choice,stage);
+    for (int pass=0;pass<2;pass++) {
+        for (int i=0;i<reply_count;i++)
+            if (replies[i].card==card && !strcmp(key,replies[i].key)) return replies[i].text;
+        *strrchr(key,'.')=0;
+    }
+    return card->offline[stage];
+}
 
 static CharacterCard g_default;
 static int           g_default_ready;
@@ -59,7 +78,7 @@ static void append_utf8(char *dst, int size, const char *src)
 /* 多行字段之间用换行连接；name / 称呼这类单行字段用空格。 */
 static void field_append(char *dst, int size, const char *val, int multiline)
 {
-    if (!val || !*val) return;
+    if (!val || !*val || strlen(dst)+!!dst[0]+strlen(val)>=(size_t)size) { field_error=1; return; }
 
     if (dst[0]) {
         int used = (int)strlen(dst);
@@ -112,12 +131,22 @@ static void apply_field(CharacterCard *c, const char *key, const char *val)
     } else if (strncmp(key, "offline", 7) == 0 && key[7] >= '0' && key[7] <= '4' && key[8] == '\0') {
         int i = key[7] - '0';
         field_append(c->offline[i], (int)sizeof(c->offline[i]), val, 1);
-    }
-    /* 未知键静默忽略，方便以后加字段 */
+    } else if (!strncmp(key,"offline.",8) && key[8]) {
+        int i=0;
+        while (i<reply_count && (replies[i].card!=c || strcmp(replies[i].key,key+8))) i++;
+        if (i==reply_count) {
+            if (i>=MAX_NODES*MAX_CHOICES || strlen(key+8)>=sizeof replies[0].key) { field_error=1; return; }
+            replies[i]=(SceneReply){.card=c};
+            strcpy(replies[i].key,key+8);
+            reply_count++;
+        }
+        field_append(replies[i].text,CARD_OFFLINE_MAX,val,1);
+    } else fprintf(stderr,"角色 %s 忽略未知字段 %s\n",c->id,key);
 }
 
 int characters_load(const char *path)
 {
+    g_card_count=reply_count=field_error=0;
     FILE *f = fopen(path, "rb");
     if (!f) {
         printf("角色卡未找到（%s），使用内置默认人设\n", path);
@@ -157,11 +186,15 @@ int characters_load(const char *path)
         if (line[0] == ':' && line[1] == ':') {
             if (g_card_count >= MAX_CARDS) {
                 fprintf(stderr, "角色卡超过 %d 张，%s:%d 之后被忽略\n", MAX_CARDS, path, line_no);
-                break;
+                fclose(f); return -1;
+            }
+            trim(line + 2);
+            if (!line[2] || strlen(line+2)>=MAX_ID || character_find(line+2)) {
+                fprintf(stderr,"%s:%d 角色 id 为空、重复或过长\n",path,line_no);
+                fclose(f); return -1;
             }
             cur = &g_cards[g_card_count++];
             memset(cur, 0, sizeof(*cur));
-            trim(line + 2);
             append_utf8(cur->id, (int)sizeof(cur->id), line + 2);
             if (!cur->id[0]) cur = NULL;
             continue;
@@ -173,6 +206,10 @@ int characters_load(const char *path)
         int   klen = split_kv(line, &val);
         if (klen == 0) continue;
         apply_field(cur, line, val);
+        if (field_error) {
+            fprintf(stderr,"%s:%d 字段 %s 为空或超出容量\n",path,line_no,line);
+            fclose(f); return -1;
+        }
     }
 
     fclose(f);
@@ -184,7 +221,7 @@ int characters_load(const char *path)
             append_utf8(g_cards[i].name, (int)sizeof(g_cards[i].name), g_cards[i].id);
         if (g_cards[i].id[0]) usable++;
     }
-    return usable;
+    return usable ? usable : -1;
 }
 
 int characters_count(void) { return g_card_count; }

@@ -11,7 +11,10 @@
 
 /* 槽位界面动作码 */
 #define SLOT_NONE       -1
-#define SLOT_CLOSE       3
+#define SLOT_CLOSE      -2
+void menu_refresh_slots(const Game *g);
+void menu_preview_slots(const Game *g);
+void menu_reset_log(void);
 
 int  menu_update_title(void);
 void menu_draw_title(void);

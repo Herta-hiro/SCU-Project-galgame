@@ -49,8 +49,9 @@ typedef struct {
     char offline[5][CARD_OFFLINE_MAX];   /* offline0..offline4 */
 } CharacterCard;
 
-/* 读角色卡，返回成功加载的卡数；0 = 文件缺失或没有有效卡。 */
+/* 0 = 文件缺失，-1 = 内容错误。 */
 int characters_load(const char *path);
+const char *character_offline(const CharacterCard *card,const char *node,int choice,int stage);
 
 int  characters_count(void);
 const CharacterCard *character_find(const char *id);

@@ -64,6 +64,7 @@ static int   g_visible;
 static float g_acc;
 static char  g_speaker[40];
 static char  g_text[MAX_TEXT];
+static int page_start,page_end;
 
 static Font load_font(int size, int *cps, int count, int *ok)
 {
@@ -88,6 +89,9 @@ static Font load_font(int size, int *cps, int count, int *ok)
            不等于我们要的字号——用这一点识别失败，然后继续试下一个。
            失败拿到的就是默认字体本身，不能 Unload。 */
         if (f.baseSize == size && f.texture.id != 0) {
+            int index=GetGlyphIndex(f,0x4e2d);
+            if (index<0 || index>=f.glyphCount || f.glyphs[index].value!=0x4e2d ||
+                f.recs[index].width<=0) { UnloadFont(f); continue; }
             SetTextureFilter(f.texture, TEXTURE_FILTER_BILINEAR);
             *ok = 1;
             if (first_existing >= 0 && i != first_existing)
@@ -113,13 +117,56 @@ void ui_shutdown(void)
     if (g_font_ok) UnloadFont(g_font);
 }
 
-void ui_begin_line(const char *speaker, const char *text)
+/* 返回这一行之后的字节位置。正文和记录页共用真实字宽。 */
+static const char *row_end(const char *s,float width,float size)
 {
-    snprintf(g_speaker, sizeof(g_speaker), "%s", speaker ? speaker : "");
-    snprintf(g_text, sizeof(g_text), "%s", text ? text : "");
-    g_total   = utf8_char_count(g_text);
-    g_visible = 0;
-    g_acc     = 0.0f;
+    const char *p=s;
+    float used=0;
+    while (*p) {
+        char cp[5]={0};
+        int len=utf8_seq_len(p);
+        memcpy(cp,p,len);
+        float w=ui_text_width(cp,size)+(p!=s?1:0);
+        if (p!=s && used+w>width) break;
+        used+=w;
+        p+=len;
+    }
+    return p;
+}
+
+int ui_rows(const char *s,float width,float size)
+{
+    int rows=0;
+    while (*s) { s=row_end(s,width,size); rows++; }
+    return rows?rows:1;
+}
+
+static void begin_page(int start)
+{
+    page_start=start;
+    const char *p=g_text+start;
+    for (int i=0;i<BODY_ROWS && *p;i++) p=row_end(p,TEXT_W,BODY_SIZE);
+    page_end=(int)(p-g_text);
+    char tmp=g_text[page_end];
+    g_text[page_end]=0;
+    g_total=utf8_char_count(g_text+start);
+    g_text[page_end]=tmp;
+    g_visible=0;
+    g_acc=0;
+}
+
+int ui_next_page(void)
+{
+    if (!g_text[page_end]) return 0;
+    begin_page(page_end);
+    return 1;
+}
+
+void ui_begin_line(const char *speaker,const char *text)
+{
+    utf8_copy(g_speaker,sizeof g_speaker,speaker?speaker:"");
+    utf8_copy(g_text,sizeof g_text,text?text:"");
+    begin_page(0);
 }
 
 void ui_tick(float dt, int fast)
@@ -149,53 +196,24 @@ void ui_finish(void)
     g_visible = g_total;
 }
 
-/* 按码点折行绘制。中文字宽按一个字号算，ASCII 按 0.55 字号算。
-   不用 MeasureTextEx 逐字测量，那在打字机每帧重算会拖慢帧率。
-   max_rows <= 0 表示不限行数；超出时截断并补省略号。 */
-int ui_draw_wrapped_limited(const char *text, float x, float y, float max_w,
-                            float fs, Color color, float line_h, int max_rows)
+int ui_draw_wrapped_limited(const char *text,float x,float y,float max_w,
+                            float fs,Color color,float line_h,int max_rows)
 {
-    char buf[MAX_TEXT + 8];
-    const char *p = text;
-    float cur = 0.0f;
-    float cy = y;
-    int   bi = 0;
-    int   in_line = 0;
-    int   row = 1;
-    int   truncated = 0;
-
-    while (*p) {
-        int   len = utf8_seq_len(p);      /* 尾部不完整按 1 算，不会读过 NUL */
-        float w   = (len == 1) ? (fs * 0.55f) : fs;
-
-        if (cur + w > max_w && in_line > 0) {
-            if (max_rows > 0 && row >= max_rows) { truncated = 1; break; }
-            buf[bi] = '\0';
-            ui_draw_text(buf, x, cy, fs, color);
-            cy += line_h;
-            row++;
-            bi = 0;
-            cur = 0.0f;
-            in_line = 0;
-        }
-
-        if (bi + len >= (int)sizeof(buf) - 4) { truncated = 1; break; }
-        memcpy(buf + bi, p, (size_t)len);
-        bi += len;
-        p  += len;
-        cur += w;
-        in_line++;
+    char buf[MAX_TEXT+8];
+    int row=0;
+    while (*text) {
+        const char *end=row_end(text,max_w,fs);
+        int more=*end && max_rows>0 && row+1>=max_rows;
+        if (more) end=row_end(text,max_w-ui_text_width("…",fs)-1,fs);
+        size_t n=(size_t)(end-text);
+        if (n>MAX_TEXT) break;
+        memcpy(buf,text,n); buf[n]=0;
+        if (more) strcat(buf,"…");
+        ui_draw_text(buf,x,y+line_h*row++,fs,color);
+        if (more) break;
+        text=end;
     }
-
-    if (truncated) {
-        buf[bi] = '\0';
-        ui_draw_text_fit(buf, x, cy, max_w, fs, color);
-    } else if (bi > 0) {
-        buf[bi] = '\0';
-        ui_draw_text(buf, x, cy, fs, color);
-    }
-
-    return row;
+    return row?row:1;
 }
 
 int ui_draw_wrapped(const char *text, float x, float y, float max_w,
@@ -235,7 +253,7 @@ void ui_draw(const Game *g)
 
     /* 正文（按已显示码点截断，最多三行，超出的部分补省略号） */
     char shown[MAX_TEXT + 8];
-    utf8_truncate(shown, (int)sizeof(shown), g_text, g_visible);
+    utf8_truncate(shown, (int)sizeof(shown), g_text+page_start, g_visible);
     if (shown[0])
         ui_draw_wrapped_limited(shown, TEXT_X, TEXT_Y, TEXT_W, BODY_SIZE,
                                 COL_BODY, LINE_H, BODY_ROWS);
@@ -244,7 +262,7 @@ void ui_draw(const Game *g)
     const char *hint = NULL;
     if (g->waiting_choice)      hint = "选择一个选项";
     else if (g->finished)       hint = "本章结束 · Esc 回到标题";
-    else if (ui_is_done())      hint = "点击继续";
+    else if (ui_is_done())      hint = g_text[page_end] ? "点击翻页" : "点击继续";
 
     if (hint) {
         Vector2 sz = MeasureTextEx(g_font, hint, 19, 1.0f);

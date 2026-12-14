@@ -24,6 +24,7 @@ LIM = {
     "MAX_TEXT": 512,       # 台词缓冲，最多 511 字节
     "MAX_CHOICES": 4,
     "MAX_ID": 32,          # 节点 id，最多 31 字节
+    "MAX_CARDS": 16,
     "SPEAKER": 40,         # 说话人，最多 39 字节
     "CHOICE_TEXT": 80,     # 选项文字，最多 79 字节
     "CHOICE_PROMPT": 160,
@@ -124,8 +125,10 @@ def check_cards(path, rep):
             if blen(cid) >= LIM["MAX_ID"]:
                 rep.err(path, no, f"角色 id「{cid}」{blen(cid)} 字节，上限 {LIM['MAX_ID'] - 1}")
             if cid in seen:
-                rep.warn(path, no, f"角色 id「{cid}」重复，后一张会覆盖查找结果")
+                rep.err(path, no, f"角色 id「{cid}」重复")
             seen.add(cid)
+            if len(seen)>LIM['MAX_CARDS']:
+                rep.err(path,no,'角色卡超过 16 张')
             cur = {"_line": no, "_fields": {}}
             cards[cid] = cur
             continue
@@ -140,7 +143,10 @@ def check_cards(path, rep):
             continue
         key, val = parts[0].strip(), parts[1].strip()
 
-        if key not in CARD_KEYS:
+        key = {'人设':'persona','规则':'rules','场景':'scene','名字':'name','台词':'line'}.get(key,key)
+        if not val:
+            rep.err(path,no,'字段值不能为空')
+        if key not in CARD_KEYS and not re.fullmatch(r'offline\..+\.[1-4](?:\.[0-4])?',key):
             rep.warn(path, no, f"未知字段「{key}」，不会被读取")
             continue
 
@@ -218,7 +224,7 @@ def check_script(path, cards, rep):
 
         if line.startswith("->"):
             body = line[2:].strip()
-            fields = body.split("|")
+            fields = [x.strip(' \t') for x in body.split("|")]
             if len(fields) < 2:
                 rep.err(path, no, "选项缺目标：应写成「-> 文字|目标节点」")
                 continue
@@ -252,6 +258,10 @@ def check_script(path, cards, rep):
             f = ch["fields"]
             text = f[0]
             target = f[1].strip()
+            if not text or not target:
+                rep.err(path,ch['line'],'选项文字和目标不能为空')
+            if not target.startswith('@') and len(f)==4 and f[3]:
+                rep.err(path,ch['line'],'普通选项好感度应写第五列，例如 文字|目标|台词||+2')
             if blen(text) >= LIM["CHOICE_TEXT"]:
                 rep.err(path, ch["line"],
                         f"选项文字「{text}」{blen(text)} 字节，上限 {LIM['CHOICE_TEXT'] - 1}")
@@ -264,8 +274,8 @@ def check_script(path, cards, rep):
                 rep.err(path, ch["line"], "第四列（场景）超长，会被截断")
             if len(f) > 4:
                 delta = f[4].strip()
-                if not re.fullmatch(r"[+-]?\d+", delta):
-                    rep.err(path, ch["line"], f"第五列好感度「{delta}」不是整数，会被当成 0")
+                if not re.fullmatch(r"[+-]?[0-9]+", delta) or abs(int(delta))>100:
+                    rep.err(path, ch["line"], f"第五列好感度「{delta}」应为 -100 到 100 的整数")
                 elif abs(int(delta)) > 10:
                     rep.warn(path, ch["line"], f"好感度一次变动 {delta}，建议不超过 ±10")
 
@@ -275,6 +285,8 @@ def check_script(path, cards, rep):
                     rep.err(path, ch["line"], f"AI 分支写法应为 @角色id:返回节点，实际是「{target}」")
                     continue
                 char_id, ret = m.group(1), m.group(2)
+                if max(blen(char_id),blen(ret or ''))>=LIM['MAX_ID'] or blen(target)>2*LIM['MAX_ID']:
+                    rep.err(path,ch['line'],'AI 目标过长，角色与返回节点各限 31 字节')
                 if cards is not None and char_id not in cards:
                     rep.err(path, ch["line"], f"AI 分支引用了不存在的角色「{char_id}」")
                 if not ret:
@@ -305,6 +317,18 @@ def check_script(path, cards, rep):
             if nid not in seen:
                 rep.warn(path, nodes[nid]["line"], f"节点「{nid}」走不到，检查是不是漏了跳转")
 
+    count=0
+    for cid, card in (cards or {}).items():
+        for key in card['_fields']:
+            if not key.startswith('offline.'):
+                continue
+            count+=1
+            nid,number,_=re.fullmatch(r'offline\.(.+?)\.([1-4])(?:\.([0-4]))?',key).groups()
+            choices=nodes.get(nid,{}).get('choices',[])
+            if int(number)>len(choices) or choices[int(number)-1]['fields'][1].split(':')[0]!='@'+cid:
+                rep.err(path,card['_line'],f'{cid} 的 {key} 没有对应 AI 选项')
+    if count>256:
+        rep.err(path,1,'场景离线回复超过 256 组')
     return nodes, total_lines
 
 

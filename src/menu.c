@@ -25,6 +25,34 @@ static const char *TITLE_ITEMS[] = { "开始新游戏", "继续游戏", "退出"
 #define TITLE_COUNT 3
 
 static int g_title_sel = 0;   /* 当前高亮项，鼠标和键盘共用 */
+static SaveSlotInfo slots[SAVE_SLOTS];
+static int has_save;
+static SlotStatus slot_notice;
+void menu_refresh_slots(const Game *g)
+{
+    has_save=0;
+    slot_notice=SLOT_EMPTY;
+    for (int i=0;i<SAVE_SLOTS;i++) {
+        SlotStatus status=save_slot_info(g,i,slots+i);
+        if (status==SLOT_OK) has_save=1;
+        else if (status!=SLOT_EMPTY) slot_notice=status;
+    }
+}
+
+/* 截图用合成槽位，不读写玩家存档。 */
+void menu_preview_slots(const Game *g)
+{
+    for (int i=0;i<SAVE_SLOTS;i++) {
+        slots[i]=(SaveSlotInfo){0};
+        if (i<2 && i<g->nodes[0].line_count) {
+            slots[i].exists=1;
+            slots[i].status=SLOT_OK;
+            slots[i].affinity=i*4;
+            slots[i].timestamp=time(NULL);
+            utf8_truncate(slots[i].preview,sizeof slots[i].preview,g->nodes[0].lines[i].text,24);
+        }
+    }
+}
 
 static int title_hover(void)
 {
@@ -39,7 +67,6 @@ static int title_hover(void)
 int menu_update_title(void)
 {
     /* 有任意存档才允许“继续” */
-    int has_save = save_exists(0) || save_exists(1) || save_exists(2);
 
     int mh = title_hover();
     Vector2 md = GetMouseDelta();
@@ -88,7 +115,6 @@ void menu_draw_title(void)
 
     DrawRectangle(490, 320, 300, 1, (Color){ 60, 70, 86, 255 });
 
-    int has_save = save_exists(0) || save_exists(1) || save_exists(2);
 
     for (int i = 0; i < TITLE_COUNT; i++) {
         Rectangle r = { 490, 380.0f + i * 72.0f, 300, 56 };
@@ -105,6 +131,10 @@ void menu_draw_title(void)
         ui_draw_text(TITLE_ITEMS[i], r.x + (r.width - tw) * 0.5f, r.y + 16, 24, tc);
     }
 
+    if (!has_save && slot_notice!=SLOT_EMPTY) {
+        const char *notice=save_status_text(slot_notice);
+        ui_draw_text(notice,(SCREEN_W-ui_text_width(notice,18))/2,610,18,COL_DIM);
+    }
     ui_draw_text("C 语言 + raylib · 课程作业演示", 60, SCREEN_H - 44, 17,
                  (Color){ 96, 108, 124, 255 });
 }
@@ -154,8 +184,7 @@ void menu_draw_slots(Game *g, int saving)
     int hov = slot_hover();
 
     for (int i = 0; i < SAVE_SLOTS; i++) {
-        SaveSlotInfo info;
-        save_slot_info(i, &info);
+        SaveSlotInfo info=slots[i];
 
         Rectangle r = { 240, 180.0f + i * 144.0f, 800, 120 };
         int on = (i == hov);
@@ -169,7 +198,7 @@ void menu_draw_slots(Game *g, int saving)
                      info.exists ? COL_TITLE : (Color){ 62, 70, 82, 255 });
 
         if (!info.exists) {
-            ui_draw_text("空", r.x + 110, r.y + 44, 22, (Color){ 88, 98, 112, 255 });
+            ui_draw_text(save_status_text(info.status), r.x + 110, r.y + 44, 22, COL_DIM);
         } else {
             char when[48];
             fmt_time(info.timestamp, when, (int)sizeof(when));
@@ -188,25 +217,35 @@ void menu_draw_slots(Game *g, int saving)
 
 /* ============ 对话记录 ============ */
 
-static int log_scroll = 0;
+enum { LOG_TOP=120, LOG_HEIGHT=500 };
+static int log_scroll,log_height,offsets[MAX_LOG+1];
+static int log_dirty=1;
+void menu_reset_log(void) { log_dirty=1; log_scroll=0; }
+
+static void log_layout(Game *g)
+{
+    if (!log_dirty) return;
+    log_height=0;
+    for (int i=0;i<g->log.count;i++) {
+        const Line *ln=&g->log.entries[i];
+        offsets[i]=log_height;
+        log_height+=30*ui_rows(ln->text,ln->speaker[0]?840:960,21)+26;
+    }
+    offsets[g->log.count]=log_height;
+    log_dirty=0;
+}
 
 int menu_update_log(Game *g)
 {
-    int total = g->log.count;
-    int page  = 6;
-    int max_scroll = total > page ? total - page : 0;
-
-    if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W))      log_scroll++;
-    if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S))    log_scroll--;
-    if (IsKeyPressed(KEY_PAGE_UP))                        log_scroll += page;
-    if (IsKeyPressed(KEY_PAGE_DOWN))                      log_scroll -= page;
-
-    float wheel = GetMouseWheelMove();
-    if (wheel > 0.0f) log_scroll += (int)wheel;
-    if (wheel < 0.0f) log_scroll += (int)wheel;
-
-    if (log_scroll < 0) log_scroll = 0;
-    if (log_scroll > max_scroll) log_scroll = max_scroll;
+    log_layout(g);
+    int max_scroll=log_height>LOG_HEIGHT?log_height-LOG_HEIGHT:0;
+    if (IsKeyPressed(KEY_UP) || IsKeyPressed(KEY_W)) log_scroll+=60;
+    if (IsKeyPressed(KEY_DOWN) || IsKeyPressed(KEY_S)) log_scroll-=60;
+    if (IsKeyPressed(KEY_PAGE_UP)) log_scroll+=LOG_HEIGHT-30;
+    if (IsKeyPressed(KEY_PAGE_DOWN)) log_scroll-=LOG_HEIGHT-30;
+    log_scroll+=(int)(GetMouseWheelMove()*72);
+    if (log_scroll<0) log_scroll=0;
+    if (log_scroll>max_scroll) log_scroll=max_scroll;
 
     if (IsKeyPressed(KEY_ESCAPE) || IsKeyPressed(KEY_TAB) ||
         IsMouseButtonPressed(MOUSE_BUTTON_RIGHT))
@@ -232,25 +271,19 @@ void menu_draw_log(Game *g)
         return;
     }
 
-    int page = 6;
-    int end   = g->log.count - log_scroll;
-    int start = end - page;
-    if (start < 0) start = 0;
-
-    float y = 132.0f;
-    for (int i = start; i < end; i++) {
-        const Line *ln = &g->log.entries[i];
-
-        if (ln->speaker[0])
-            ui_draw_text(ln->speaker, 120, y, 19, COL_TITLE);
-
-        float tx = ln->speaker[0] ? 240.0f : 120.0f;
-        int rows = ui_draw_wrapped(ln->text, tx, y, SCREEN_W - 200 - tx, 21,
-                                   COL_TEXT, 30);
-
-        y += 30.0f * rows + 26.0f;
-        if (y > SCREEN_H - 90) break;
+    log_layout(g);
+    int top=log_height-LOG_HEIGHT-log_scroll;
+    if (top<0) top=0;
+    BeginScissorMode(110,LOG_TOP,1060,LOG_HEIGHT);
+    for (int i=0;i<g->log.count;i++) {
+        if (offsets[i+1]<=top || offsets[i]>=top+LOG_HEIGHT) continue;
+        float y=LOG_TOP+offsets[i]-top;
+        const Line *ln=&g->log.entries[i];
+        if (ln->speaker[0]) ui_draw_text_fit(ln->speaker,120,y,108,19,COL_TITLE);
+        float tx=ln->speaker[0]?240:120;
+        ui_draw_wrapped(ln->text,tx,y,1080-tx,21,COL_TEXT,30);
     }
+    EndScissorMode();
 
     DrawRectangle(120, SCREEN_H - 84, SCREEN_W - 240, 1,
                   (Color){ 52, 60, 72, 255 });

@@ -12,6 +12,8 @@ void ui_begin_line(const char *speaker, const char *text);
 void ui_tick(float dt, int fast);
 int  ui_is_done(void);
 void ui_finish(void);
+int ui_next_page(void);
+int ui_rows(const char *text,float width,float size);
 
 /* 绘制 */
 void ui_draw(const Game *g);
